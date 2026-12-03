@@ -54,6 +54,7 @@
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "fast-check": "catalog:",
     "tsup": "catalog:",
     "typescript": "catalog:",
     "vite-node": "catalog:",
