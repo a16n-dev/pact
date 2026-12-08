@@ -11,6 +11,8 @@ import { blobFields } from '../src/blobs/blobFields';
 import { normaliseServerUrl } from '../src/sync/serverUrl';
 import { UnauthorizedError } from '../src/sync/http';
 import { FakeServer } from './fakeServer';
+import { dumpAdapter } from './fixtureSupport';
+import { signIn } from './signIn';
 import type { StoredRecord } from '../src/record';
 
 const notes = defineCollection({
@@ -26,6 +28,13 @@ const docs = defineCollection({
   idPrefix: 'd',
   merge: 'field',
   schema: (base) => base.extend({ body: yText() }),
+});
+
+const pages = defineCollection({
+  name: 'pages',
+  idPrefix: 'pg',
+  merge: 'field',
+  schema: (base) => base.extend({ title: yText(), body: yText() }),
 });
 
 const local = defineCollection({
@@ -69,18 +78,18 @@ async function signedInStore(deviceName: string, opts: Options = {}) {
     blobs: opts.blobs,
     blobHashes: opts.blobs ? blobFields({ notes: ['title'] }) : undefined,
   });
-  const begun = await store.sync.beginSignIn({
-    url: server.origin,
-    appId: 'app',
-    deviceName,
-    redirectUri: 'https://app.test/callback',
-  });
-  const redirect = server.authorize(begun.authorizeUrl, { username: 'alice', password: 'pw' });
-  if ('error' in redirect) throw new Error(redirect.error);
-  const result = await store.sync.completeSignIn(redirect);
-  expect(result).toEqual({ ok: true });
+  await signIn(store, server, deviceName);
   await vi.waitFor(() => expect(server.openSockets('app')).toBeGreaterThan(0));
   return { store, adapter };
+}
+
+class SilentSocket {
+  onopen: (() => void) | null = null;
+  onmessage: ((e: { data: string }) => void) | null = null;
+  onclose: ((e: { code: number; reason: string }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  send(): void {}
+  close(): void {}
 }
 
 // Holds every request until released, so a test can overlap work with a switch.
@@ -92,6 +101,23 @@ function heldNetwork() {
     return server.fetch(...args);
   });
   return { release };
+}
+
+// Holds the first push until released, resolving `started` once it is in flight.
+function heldPush() {
+  let release!: () => void;
+  let started!: () => void;
+  const open = new Promise<void>((resolve) => (release = resolve));
+  const entered = new Promise<void>((resolve) => (started = resolve));
+  vi.stubGlobal('fetch', async (...args: Parameters<typeof fetch>) => {
+    if (String(args[0] instanceof Request ? args[0].url : args[0]).endsWith('/sync/push')) {
+      started();
+      await open;
+      vi.stubGlobal('fetch', server.fetch);
+    }
+    return server.fetch(...args);
+  });
+  return { started: entered, release };
 }
 
 async function settled(store: Store<any>) {
@@ -184,6 +210,9 @@ describe('sign-in', () => {
 
   it('signs out when a stored token is rejected at startup', async () => {
     const { store, adapter } = await signedInStore('Laptop');
+    // Realtime's open-time pull would otherwise meet the revoked token and
+    // clear it before the second store reads it.
+    await store.sync.pull();
     const token = (await store.sync.credentials())!.token;
     store.dispose();
     server.revoke(token);
@@ -339,6 +368,19 @@ describe('push and pull', () => {
     expect((await b.store.collection('docs').get('d-1'))?.body).toBe('hello');
   });
 
+  it('keeps a write made while its document is being pushed queued', async () => {
+    const { store } = await signedInStore('A');
+    store.dispose();
+    const push = heldPush();
+    await store.collection('notes').create({ id: 'nt-1', title: 'first' });
+    await push.started;
+    await store.collection('notes').update('nt-1', { title: 'second' });
+    push.release();
+    await vi.waitFor(async () => expect(await store.sync.pending()).toBe(0));
+    const versions = server.versionsOf('app', 'n', 'nt-1');
+    expect(versions.map((v) => JSON.parse(v.data).fields.title)).toContain('second');
+  });
+
   it('debounces text pushes per document', async () => {
     const { store } = await signedInStore('A');
     // Realtime's open-time pull and drain would otherwise race the edits below.
@@ -383,6 +425,7 @@ describe('push and pull', () => {
     await store.collection('notes').createMany([{ title: 'a' }, { title: 'b' }, { title: 'c' }]);
     await store.collection('docs').createMany([{ body: 'x' }, { body: 'y' }]);
     expect(await store.sync.pending()).toBe(5);
+    await store.sync.drain().catch(() => {});
     server.offline = false;
     const before = server.requests.filter((r) => r.path === '/sync/push').length;
     await store.sync.drain();
@@ -499,6 +542,8 @@ describe('push and pull', () => {
 
   it('resync drops local state and pulls everything again', async () => {
     const { store, adapter } = await signedInStore('A');
+    // Realtime's open-time pull and drain would otherwise race the resync.
+    store.dispose();
     await store.collection('notes').create({ id: 'nt-1', title: 'a' });
     await store.sync.drain();
     server.offline = true;
@@ -542,6 +587,361 @@ describe('push and pull', () => {
       const cursor = await adapter.get('_config', 'cursor');
       expect(cursor && !('enc' in cursor) ? cursor.fields.cursor : null).toBe(seq);
     });
+  });
+});
+
+describe.each([
+  { name: 'unencrypted', phrase: null },
+  { name: 'with a shared key', phrase: 'shared' },
+])('text edits around a compaction ($name)', ({ phrase }) => {
+  let cipher: DocCipher | undefined;
+
+  beforeEach(async () => {
+    cipher = phrase
+      ? createWebCryptoCipher(await deriveEncryptionKey(phrase, 'app', 1_000))
+      : undefined;
+  });
+
+  // Realtime would pull and push on its own schedule, so these devices sync
+  // only when the test says.
+  async function device(name: string, opts: Options = {}) {
+    const signedIn = await signedInStore(name, { ...opts, cipher });
+    signedIn.store.dispose();
+    return { ...signedIn, docs: signedIn.store.collection('docs') };
+  }
+
+  async function bodyOf(store: Store<any>): Promise<string | undefined> {
+    return ((await store.collection('docs').get('d-1')) as { body: string } | null)?.body;
+  }
+
+  it('replays an edit pushed after a compaction it had not seen, across a reload', async () => {
+    const a = await device('A');
+    const b = await device('B', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await b.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    await a.docs.compactText('d-1');
+    await a.store.sync.drain();
+    await b.store.sync.drain();
+
+    const reopened = await Store.create({
+      adapter: b.adapter,
+      collections: [notes, docs, local],
+      encryption: cipher ? { cipher } : undefined,
+    });
+    reopened.dispose();
+    await reopened.sync.pull();
+    expect(await bodyOf(reopened)).toBe('one two');
+    await reopened.sync.drain();
+    await a.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('one two');
+  });
+
+  it('carries over an edit pushed while another device was compacting', async () => {
+    const a = await device('A');
+    const b = await device('B', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await b.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    const aToken = (await a.store.sync.credentials())!.token;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get('authorization');
+      if (input.endsWith('/sync/push') && auth === `Bearer ${aToken}`) {
+        throw new TypeError('fetch failed');
+      }
+      return server.fetch(input, init);
+    });
+    await a.docs.compactText('d-1');
+    await b.store.sync.drain();
+    vi.stubGlobal('fetch', server.fetch);
+    await a.store.sync.drain();
+
+    await b.store.sync.pull();
+    await a.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('one two');
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    expect(await bodyOf(b.store)).toBe('one two');
+  });
+
+  it('replays a queued edit across compactions by two other devices', async () => {
+    const a = await device('A');
+    const b = await device('B');
+    const c = await device('C', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await c.store.sync.pull();
+    await c.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    await a.docs.update('d-1', { body: 'zero one' });
+    await a.docs.compactText('d-1');
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await b.docs.compactText('d-1');
+    await b.store.sync.drain();
+    await c.store.sync.drain();
+
+    await c.store.sync.pull();
+    expect(await bodyOf(c.store)).toBe('zero one two');
+    await c.store.sync.drain();
+    await a.store.sync.pull();
+    await b.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('zero one two');
+    expect(await bodyOf(b.store)).toBe('zero one two');
+  });
+
+  it('replays only the edits a push had not sent when a compaction saw that push', async () => {
+    const a = await device('A', { textPushDelayMs: 60_000 });
+    const b = await device('B');
+    const key = cipher ? `docs@${await cipher.keyId()}` : 'docs';
+    const push = heldPush();
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await push.started;
+    await a.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    push.release();
+    await vi.waitFor(() => expect(server.versionsOf('app', key, 'd-1')).toHaveLength(1));
+    await b.store.sync.pull();
+    await b.docs.compactText('d-1');
+    await b.store.sync.drain();
+
+    await a.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('one two');
+  });
+
+  it('replays an edit the server refused for being behind a compaction before pushing it again', async () => {
+    const a = await device('A');
+    const b = await device('B', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await a.docs.compactText('d-1');
+    await a.store.sync.drain();
+    await b.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    await b.store.sync.drain();
+    expect(server.refusals).toBe(1);
+    expect(await b.store.sync.pending()).toBe(0);
+
+    await a.docs.updateText('d-1', 'body', { base: 'one', next: 'zero one' });
+    await a.store.sync.drain();
+    await a.store.sync.pull();
+    await b.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('zero one two');
+    expect(await bodyOf(b.store)).toBe('zero one two');
+  });
+
+  it('keeps every text field of a compaction that lost to a concurrent one', async () => {
+    const collections = [notes, docs, local, pages];
+    const a = await device('A', { collections });
+    const b = await device('B', { collections });
+    const pagesOf = (store: Store<any>) => store.collection('pages');
+    await pagesOf(a.store).create({ id: 'pg-1', title: 'title', body: 'body' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await pagesOf(a.store).updateText('pg-1', 'title', { base: 'title', next: 'title one' });
+    await pagesOf(a.store).compactText('pg-1');
+    await pagesOf(b.store).updateText('pg-1', 'body', { base: 'body', next: 'body two' });
+    await pagesOf(b.store).compactText('pg-1');
+    await a.store.sync.drain();
+    await b.store.sync.drain();
+
+    await a.store.sync.pull();
+    for (const store of [a.store, b.store]) {
+      expect(await pagesOf(store).get('pg-1')).toMatchObject({
+        title: 'title one',
+        body: 'body two',
+      });
+    }
+  });
+
+  it('takes in an edit that reaches the server between the pull and push of a compaction', async () => {
+    const a = await device('A');
+    const b = await device('B', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await a.docs.compactText('d-1');
+    await b.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    const aToken = (await a.store.sync.credentials())!.token;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const auth = new Headers(init?.headers).get('authorization');
+      if (input.endsWith('/sync/push') && auth === `Bearer ${aToken}`) {
+        vi.stubGlobal('fetch', server.fetch);
+        await b.store.sync.drain();
+      }
+      return server.fetch(input, init);
+    });
+    await a.store.sync.drain();
+    expect(server.refusals).toBe(1);
+
+    await b.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('one two');
+    expect(await bodyOf(b.store)).toBe('one two');
+    const key = cipher ? `docs@${await cipher.keyId()}` : 'docs';
+    expect(server.versionsOf('app', key, 'd-1')).toHaveLength(2);
+  });
+
+  it('holds back a compaction until it can merge every version on the server', async () => {
+    const a = await device('A');
+    const b = await device('B', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    // B's clock runs ahead of A's drift bound, so A skips B's version.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const now = Date.now();
+    vi.setSystemTime(now + 600_000);
+    await b.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    await b.store.sync.drain();
+    vi.setSystemTime(now);
+    await a.docs.compactText('d-1');
+    await a.store.sync.drain();
+    expect(server.refusals).toBeGreaterThan(0);
+    expect(await a.store.sync.pending()).toBe(1);
+
+    vi.setSystemTime(now + 600_000);
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    expect(await bodyOf(a.store)).toBe('one two');
+    expect(await bodyOf(b.store)).toBe('one two');
+  });
+
+  it('turns the plaintext text base an older build queued into a sealed one', async () => {
+    const a = await device('A');
+    const b = await device('B', { textPushDelayMs: 60_000 });
+    await a.docs.create({ id: 'd-1', body: 'zqx_ one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await b.docs.updateText('d-1', 'body', { base: 'zqx_ one', next: 'zqx_ one two' });
+    const [queued] = await b.adapter.getAll('_outbox');
+    const entry = queued!.record as StoredRecord;
+    await b.adapter.put('_outbox', queued!.id, {
+      ...entry,
+      fields: { ...entry.fields, textBase: { body: 'zqx_ one' } },
+    });
+    for (const { id } of await b.adapter.getAll('_textBases')) {
+      await b.adapter.delete('_textBases', id);
+    }
+
+    // Realtime's open-time drain would push the edit before the compaction lands.
+    vi.stubGlobal('WebSocket', SilentSocket);
+    const reopened = await Store.create({
+      adapter: b.adapter,
+      collections: [notes, docs, local],
+      encryption: cipher ? { cipher } : undefined,
+    });
+    reopened.dispose();
+    const [upgraded] = await b.adapter.getAll('_outbox');
+    expect((upgraded!.record as StoredRecord).fields).not.toHaveProperty('textBase');
+
+    if (cipher) expect(JSON.stringify(await dumpAdapter(b.adapter))).not.toMatch(/zqx_/);
+    await a.docs.compactText('d-1');
+    await a.store.sync.drain();
+    await reopened.sync.pull();
+    expect(await bodyOf(reopened)).toBe('zqx_ one two');
+  });
+});
+
+describe('a server without generations', () => {
+  async function device(name: string) {
+    const signedIn = await signedInStore(name, { textPushDelayMs: 60_000 });
+    signedIn.store.dispose();
+    return { ...signedIn, docs: signedIn.store.collection('docs') };
+  }
+
+  it('takes every push, so a client syncs as it did before generations', async () => {
+    server.ignoresGenerations = true;
+    const sent: unknown[] = [];
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      if (input.endsWith('/sync/push')) sent.push(...JSON.parse(String(init?.body)).documents);
+      return server.fetch(input, init);
+    });
+    const a = await device('A');
+    const b = await device('B');
+    await a.docs.create({ id: 'd-1', body: 'one' });
+    await a.store.sync.drain();
+    await b.store.sync.pull();
+    await a.docs.compactText('d-1');
+    await a.store.sync.drain();
+    await b.docs.updateText('d-1', 'body', { base: 'one', next: 'one two' });
+    await b.store.sync.drain();
+    expect(await b.store.sync.pending()).toBe(0);
+    expect(sent).toContainEqual(expect.objectContaining({ generation: 0 }));
+
+    await b.store.sync.pull();
+    await b.store.sync.drain();
+    await a.store.sync.pull();
+    expect((await a.docs.get('d-1'))?.body).toBe('one two');
+  });
+});
+
+describe('fake server generations', () => {
+  type Generation = { generation?: number; seenSeq?: number };
+
+  async function pushAs(token: string, documents: unknown[]) {
+    const res = await server.fetch(`${server.origin}/sync/push`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ documents }),
+    });
+    return {
+      status: res.status,
+      body: (await res.json()) as { seq: number; rejected?: Array<{ id: string; code: string }> },
+    };
+  }
+
+  function at(id: string, data: string, generation: Generation = {}) {
+    return { collection: 'notes', id, hlc: '1', data, ...generation };
+  }
+
+  function writers() {
+    return { a: server.apiToken('app'), other: server.apiToken('app') };
+  }
+
+  it('rejects a version behind another writer and still writes the rest of the push', async () => {
+    const { a, other } = writers();
+    const { body: first } = await pushAs(other, [at('n1', 'compacted', { generation: 1 })]);
+    const { body } = await pushAs(a, [
+      at('n0', 'fresh', { generation: 0 }),
+      at('n1', 'stale', { generation: 0 }),
+      at('n2', 'x'),
+    ]);
+    expect(body.rejected).toEqual([{ collection: 'notes', id: 'n1', code: 'generation_behind' }]);
+    expect(body.seq).toBe(first.seq + 2);
+    expect(server.versionsOf('app', 'notes', 'n2')[0]!.seq).toBe(first.seq + 2);
+    expect((await pushAs(a, [at('n1', 'same', { generation: 1 })])).body.rejected).toEqual([]);
+    const { body: all } = await pushAs(a, [
+      at('n0', 'stale', { generation: 0 }),
+      at('n1', 'y', {}),
+    ]);
+    expect(all.rejected).toEqual([]);
+    const { body: refused } = await pushAs(a, [at('n1', 'stale', { generation: 0 })]);
+    expect(refused.rejected).toHaveLength(1);
+    expect(refused.seq).toBe(all.seq);
+  });
+
+  it('rejects a compaction unless it saw every other version', async () => {
+    const { a, other } = writers();
+    const { body: edit } = await pushAs(other, [at('n1', 'edit')]);
+    const blind = { generation: 1, seenSeq: edit.seq - 1 };
+    expect((await pushAs(a, [at('n1', 'blind', blind)])).body.rejected).toHaveLength(1);
+    const seen = { generation: 1, seenSeq: edit.seq };
+    expect((await pushAs(a, [at('n1', 'seen', seen)])).body.rejected).toEqual([]);
+    expect((await pushAs(a, [at('n1', 'retried', seen)])).body.rejected).toEqual([]);
+    expect((await pushAs(other, [at('n1', 'theirs', seen)])).body.rejected).toHaveLength(1);
+  });
+
+  it('validates generations', async () => {
+    expect((await pushAs(writers().a, [at('n1', 'x', { seenSeq: 0 })])).status).toBe(400);
+  });
+
+  it('reports no rejections when it ignores generations', async () => {
+    server.ignoresGenerations = true;
+    const other = server.apiToken('app');
+    await pushAs(other, [at('n1', 'compacted', { generation: 1 })]);
+    const { body } = await pushAs(server.apiToken('app'), [at('n1', 'stale', { generation: 0 })]);
+    expect(body).not.toHaveProperty('rejected');
   });
 });
 
@@ -683,6 +1083,23 @@ describe('key lenses on the wire', () => {
     await a.store.sync.drain();
     expect(server.versionsOf('app', `n@${keyId}`, 'nt-1')).toHaveLength(1);
   });
+
+  it('pushes text queued in a lens after switching away from it', async () => {
+    const a = await signedInStore('A', { cipher: await cipherFor('one') });
+    const keyId = await (await cipherFor('one')).keyId();
+    a.store.dispose();
+    vi.stubGlobal('fetch', () => Promise.reject(new Error('offline')));
+    await a.store.collection('docs').create({ id: 'd-1', body: 'queued' });
+    await a.store
+      .collection('docs')
+      .compactText('d-1')
+      .catch(() => {});
+    await a.store.encryption.setKey(null);
+    vi.stubGlobal('fetch', server.fetch);
+    await a.store.sync.drain();
+    expect(server.versionsOf('app', `docs@${keyId}`, 'd-1')).toHaveLength(1);
+    expect(await a.store.sync.pending()).toBe(0);
+  });
 });
 
 function makeBlobs() {
@@ -777,6 +1194,7 @@ describe('syncNow and connection', () => {
     a.store.dispose();
     server.offline = true;
     await a.store.collection('notes').create({ id: 'nt-1', title: 'refused' });
+    await a.store.sync.drain().catch(() => {});
     server.offline = false;
     await b.store.collection('notes').create({ id: 'nt-2', title: 'from b' });
     await b.store.sync.drain();
@@ -792,6 +1210,7 @@ describe('syncNow and connection', () => {
     a.store.dispose();
     server.offline = true;
     await a.store.collection('notes').create({ id: 'nt-1', title: 'mine' });
+    await a.store.sync.drain().catch(() => {});
     server.offline = false;
     await b.store.collection('notes').create({ id: 'nt-2', title: 'from b' });
     await b.store.sync.drain();
