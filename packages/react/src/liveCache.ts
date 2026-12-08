@@ -21,6 +21,7 @@ class LiveEntry<T> {
   readonly loaded: Promise<void>;
   // Set by the first read, before `loaded` resolves.
   snapshot!: LiveSnapshot<T>;
+  snapshotLens = -1;
   dropped = false;
   running = false;
   // Changed while a read ran: one more read follows it.
@@ -110,6 +111,14 @@ class LiveEntry<T> {
     clearTimeout(this.dropTimeout);
   }
 
+  // A new snapshot object makes subscribers render again, and that render
+  // asks the cache for the key and suspends on the new lens's entry.
+  retire(): void {
+    this.drop();
+    this.snapshot = { ...this.snapshot };
+    for (const listener of this.listeners) listener();
+  }
+
   private async readUntilFresh(): Promise<void> {
     do {
       this.stale = false;
@@ -126,6 +135,7 @@ class LiveEntry<T> {
         continue;
       }
       this.snapshot = next;
+      this.snapshotLens = lensVersion;
       this.markLoaded();
       for (const listener of this.listeners) listener();
     } while (this.stale && !this.dropped);
@@ -155,14 +165,17 @@ export class LiveCache {
   private flushTimeout: ReturnType<typeof setTimeout> | undefined;
   private readonly unsubscribe: () => void;
   private disposed = false;
+  private currentLens: number;
   readonly lensVersion: () => number;
 
   constructor(store: Store<any>) {
     this.unsubscribe = store.on('change', (collection) => this.notify(collection));
     this.lensVersion = () => store.encryption.lensVersion;
+    this.currentLens = this.lensVersion();
   }
 
   entry<T>(key: string, collections: readonly string[], read: () => Promise<T>): LiveEntry<T> {
+    this.retireOtherLenses();
     const existing = this.byKey.get(key);
     if (existing) return existing as LiveEntry<T>;
     const created = new LiveEntry(this, key, collections, read);
@@ -189,6 +202,13 @@ export class LiveCache {
 
   revive(entry: LiveEntry<any>): void {
     if (this.disposed) return;
+    this.retireOtherLenses();
+    // Rendered under the previous lens and committed after the switch: its
+    // subscriber renders again and takes the new lens's entry instead.
+    if (entry.snapshot && entry.snapshotLens !== this.currentLens) {
+      entry.retire();
+      return;
+    }
     entry.dropped = false;
     this.add(entry);
     entry.refresh();
@@ -208,13 +228,38 @@ export class LiveCache {
     if (!this.byKey.has(entry.key)) this.byKey.set(entry.key, entry);
   }
 
+  // The switch bumps the lens version before it reports the changed
+  // collections, so a render in between must not get an old-lens snapshot.
+  private retireOtherLenses(): void {
+    const lens = this.lensVersion();
+    if (lens === this.currentLens) return;
+    this.currentLens = lens;
+    // An entry still on its first read keeps its place: a render is suspended
+    // on it, and its read already discards a result from the old lens.
+    for (const entry of [...this.live]) {
+      if (entry.snapshot) this.retire(entry);
+    }
+  }
+
+  private retire(entry: LiveEntry<unknown>): void {
+    this.live.delete(entry);
+    this.rereading.delete(entry);
+    if (this.byKey.get(entry.key) === entry) this.byKey.delete(entry.key);
+    entry.retire();
+  }
+
   private notify(collection: string): void {
+    this.retireOtherLenses();
     // A read already running may have read before this change; marking it now,
     // not at the batch, makes it read again as soon as it lands.
     for (const entry of this.live) {
-      if (entry.running && entry.collections.has(collection)) {
+      if (!entry.collections.has(collection)) continue;
+      if (entry.running) {
         entry.stale = true;
         this.rereading.add(entry);
+      } else {
+        // Its re-read finished before this change, so the batch must read again.
+        this.rereading.delete(entry);
       }
     }
     this.changes.add(collection);

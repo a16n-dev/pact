@@ -223,6 +223,8 @@ export class Store<Defs extends readonly CollectionDefinition[] = readonly Colle
           if (!(err instanceof UnauthorizedError)) await this.syncEngine.pull().catch(() => {});
           throw err;
         }
+        // A sign-out while the drain ran ends the sync, as one before it would.
+        if (!this.syncEngine.signedIn) return;
         await this.syncEngine.pull();
         if (!blobSync) return;
         await blobSync.push();

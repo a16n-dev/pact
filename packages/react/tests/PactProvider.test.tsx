@@ -1,8 +1,10 @@
 import { InMemoryAdapter } from '@a16n/pact-client';
-import { screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import { PactProvider } from '../src';
 import {
   APP_ID,
+  REDIRECT_URI,
   createStore,
   renderWithPact,
   server,
@@ -61,6 +63,31 @@ describe('PactProvider', () => {
     await waitFor(() => expect(server.openSockets(APP_ID)).toBe(1));
     await sleep(100);
     expect(server.openSockets(APP_ID)).toBe(1);
+  });
+
+  it("waits for a remounted provider's previous store to be disposed before opening", async () => {
+    const first = deferred<TestStore>();
+    const firstStore = await createStore();
+    const dispose = vi.spyOn(firstStore, 'dispose');
+    const open = vi.fn(() => (open.mock.calls.length === 1 ? first.promise : createStore()));
+    const { rerender } = render(
+      <PactProvider key='a' open={open} appId={APP_ID} deviceName='Test' redirectUri={REDIRECT_URI}>
+        <StoreProbe />
+      </PactProvider>
+    );
+    await waitFor(() => expect(open).toHaveBeenCalledTimes(1));
+    rerender(
+      <PactProvider key='b' open={open} appId={APP_ID} deviceName='Test' redirectUri={REDIRECT_URI}>
+        <StoreProbe />
+      </PactProvider>
+    );
+    await sleep(20);
+    expect(open).toHaveBeenCalledTimes(1);
+    first.resolve(firstStore);
+    expect(await screen.findByText('open')).toBeTruthy();
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(dispose.mock.invocationCallOrder[0]).toBeLessThan(open.mock.invocationCallOrder[1]!);
   });
 
   it('throws an open failure to the error boundary', async () => {

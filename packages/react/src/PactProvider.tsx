@@ -1,10 +1,15 @@
 import type { Store } from '@a16n/pact-client';
-import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useMemo, useState } from 'react';
 import { PactContext } from './context';
 import { LiveCache } from './liveCache';
 import { createPactSync } from './syncHooks';
 
 type OpenStore = { store: Store<any>; cache: LiveCache };
+
+// Shared by every provider, not kept per instance: a remount (a new `key`, an
+// error boundary's reset) is a new instance, and its store must not open on
+// the same database while the previous one is still open.
+let previousClose: Promise<void> = Promise.resolve();
 
 export type PactProviderProps = {
   /** Opens the app's store, including any post-open migrations. Called once per mount. */
@@ -31,13 +36,10 @@ export function PactProvider({
 }: PactProviderProps) {
   const [opened, setOpened] = useState<OpenStore | null>(null);
   const [openFailure, setOpenFailure] = useState<{ error: unknown } | null>(null);
-  // Within this provider, an open waits for the previous store to be disposed,
-  // and one whose effect was already cleaned up (StrictMode's first mount) is skipped.
-  const previousClose = useRef<Promise<void>>(Promise.resolve());
-
   useEffect(() => {
     let cancelled = false;
-    const opening = previousClose.current.then(async (): Promise<OpenStore | null> => {
+    // One whose effect was already cleaned up (StrictMode's first mount) is skipped.
+    const opening = previousClose.then(async (): Promise<OpenStore | null> => {
       if (cancelled) return null;
       const store = await open();
       return { store, cache: new LiveCache(store) };
@@ -53,13 +55,14 @@ export function PactProvider({
     return () => {
       cancelled = true;
       setOpened(null);
-      previousClose.current = opening.then(
+      const closing = opening.then(
         (next) => {
           next?.cache.dispose();
           next?.store.dispose();
         },
         () => {}
       );
+      previousClose = Promise.all([previousClose, closing]).then(() => {});
     };
   }, []);
 

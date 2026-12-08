@@ -1204,6 +1204,34 @@ describe('syncNow and connection', () => {
     expect(await a.store.sync.pending()).toBe(1);
   });
 
+  it('stops quietly when the device signs out while the drain runs', async () => {
+    const a = await signedInStore('A');
+    a.store.dispose();
+    server.offline = true;
+    await a.store.collection('notes').create({ id: 'nt-1', title: 'mine' });
+    await a.store.sync.drain().catch(() => {});
+    server.offline = false;
+    let pushed!: () => void;
+    const pushAccepted = new Promise<void>((resolve) => (pushed = resolve));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => (release = resolve));
+    // Holds the push's response, after the server has taken it.
+    vi.stubGlobal('fetch', async (...args: Parameters<typeof fetch>) => {
+      const response = await server.fetch(...args);
+      if (String(args[0]).endsWith('/sync/push')) {
+        pushed();
+        await released;
+      }
+      return response;
+    });
+    const syncing = a.store.sync.syncNow();
+    await pushAccepted;
+    await a.store.sync.signOut();
+    release();
+    await expect(syncing).resolves.toBeUndefined();
+    expect(await a.store.sync.pending()).toBe(0);
+  });
+
   it('does not pull when the drain finds the device signed out', async () => {
     const a = await signedInStore('A');
     const b = await signedInStore('B');

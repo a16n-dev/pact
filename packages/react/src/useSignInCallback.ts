@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import type { Store } from '@a16n/pact-client';
+import { useEffect, useState } from 'react';
+import { usePactContext } from './context';
 import { usePactSync } from './syncHooks';
 
 export type SignInCallbackStatus =
@@ -6,6 +8,10 @@ export type SignInCallbackStatus =
   | { status: 'pending' }
   | { status: 'success' }
   | { status: 'error'; error: Error };
+
+// The code is single-use, and a remount of the callback screen (or StrictMode
+// running the effect twice) must take the first send's result, not send again.
+const sentCodes = new WeakMap<Store<any>, Map<string, Promise<void>>>();
 
 /**
  * Completes sign-in from the redirect's query parameters, once per code.
@@ -17,28 +23,44 @@ export function useSignInCallback(params: {
   state: string | null | undefined;
 }): SignInCallbackStatus {
   const { code, state } = params;
+  const { store } = usePactContext();
   const { completeSignIn } = usePactSync();
   const [settled, setSettled] = useState<{ code: string; result: SignInCallbackStatus } | null>(
     null
   );
-  // The code is single-use, and StrictMode runs this effect twice.
-  const sentCode = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!code || !state || sentCode.current === code) return;
-    sentCode.current = code;
-    completeSignIn({ code, state }).then(
-      () => setSettled({ code, result: { status: 'success' } }),
-      (error: unknown) =>
+    if (!code || !state) return;
+    let sends = sentCodes.get(store);
+    if (!sends) {
+      sends = new Map();
+      sentCodes.set(store, sends);
+    }
+    let sending = sends.get(code);
+    if (!sending) {
+      sending = completeSignIn({ code, state });
+      sends.set(code, sending);
+    }
+    let active = true;
+    sending.then(
+      () => {
+        if (active) setSettled({ code, result: { status: 'success' } });
+      },
+      (error: unknown) => {
+        if (!active) return;
         setSettled({
           code,
           result: {
             status: 'error',
             error: error instanceof Error ? error : new Error(String(error)),
           },
-        })
+        });
+      }
     );
-  }, [code, state, completeSignIn]);
+    return () => {
+      active = false;
+    };
+  }, [code, state, store, completeSignIn]);
 
   if (!code || !state) return { status: 'idle' };
   if (settled?.code === code) return settled.result;

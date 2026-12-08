@@ -63,7 +63,7 @@ export function createPactHooks<S extends Store<any>>() {
         store.collection(collection).get(id)
       ) as DocumentOf<Defs, Name> | null,
 
-    /** Every live document in the collection. */
+    /** Leaves out deleted documents. */
     useCollection: <Name extends CollectionName<Defs>>(
       collection: Name
     ): DocumentOf<Defs, Name>[] =>

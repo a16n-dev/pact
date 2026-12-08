@@ -313,6 +313,66 @@ describe('LiveCache reads', () => {
   });
 });
 
+describe('LiveCache changes after a re-read', () => {
+  it('reads again for a change that lands after the re-read but before the batch', async () => {
+    const store = await createStore();
+    const cache = new LiveCache(store);
+    const entry = cache.entry('k', ['notes'], async () => {
+      await sleep(10);
+      return (await store.collection('notes').list()).length;
+    });
+    entry.subscribe(() => {});
+    await entry.loaded;
+    entry.refresh();
+    await sleep(2);
+    await store.collection('notes').create({ title: 'a' });
+    await sleep(30);
+    expect(entry.running).toBe(false);
+    await store.collection('notes').create({ title: 'b' });
+    await sleep(150);
+    expect(entry.getSnapshot()).toEqual({ status: 'ok', value: 2 });
+    cache.dispose();
+  });
+});
+
+describe('LiveCache lens switch', () => {
+  async function switchedCache() {
+    const store = await createStore();
+    await store.collection('notes').create({ title: 'plain' });
+    const cache = new LiveCache(store);
+    const read = async () => (await store.collection('notes').list()).length;
+    const before = cache.entry('k', ['notes'], read);
+    await before.loaded;
+    const cipher = createWebCryptoCipher(await deriveEncryptionKey('pw', 'salt', 1_000));
+    return { store, cache, read, before, switchKey: () => store.encryption.setKey(cipher) };
+  }
+
+  it('gives a render right after the switch a new entry, not the old snapshot', async () => {
+    const { cache, read, before, switchKey } = await switchedCache();
+    const listener = vi.fn();
+    before.subscribe(listener);
+    await switchKey();
+    expect(listener).toHaveBeenCalled();
+    const after = cache.entry('k', ['notes'], read);
+    expect(after).not.toBe(before);
+    await after.loaded;
+    expect(after.getSnapshot()).toEqual({ status: 'ok', value: 0 });
+    cache.dispose();
+  });
+
+  it('does not hand a remount within the unsubscribed lifetime the old snapshot', async () => {
+    const { cache, read, before, switchKey } = await switchedCache();
+    before.subscribe(() => {})();
+    await switchKey();
+    await sleep(100);
+    const after = cache.entry('k', ['notes'], read);
+    expect(after).not.toBe(before);
+    await after.loaded;
+    expect(after.getSnapshot()).toEqual({ status: 'ok', value: 0 });
+    cache.dispose();
+  });
+});
+
 describe('keys', () => {
   it('accepts only JSON primitives', () => {
     const check = () =>

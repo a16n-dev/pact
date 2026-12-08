@@ -1,7 +1,8 @@
-import { act, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { Suspense, useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  PactProvider,
   SignInError,
   usePactSync,
   useSignInCallback,
@@ -16,6 +17,7 @@ import {
   renderWithPact,
   server,
   signedInStore,
+  sleep,
   type TestStore,
 } from './harness';
 
@@ -299,6 +301,42 @@ describe('useSignInCallback', () => {
     expect(await screen.findByText('status: error')).toBeTruthy();
     const latest = status();
     expect(latest.status === 'error' && latest.error).toBeInstanceOf(SignInError);
+  });
+
+  it("reports the first send's result to a remounted callback screen without sending again", async () => {
+    const store = await createStore();
+    const completeSignIn = vi.spyOn(store.sync, 'completeSignIn');
+    const params = await authorize(store, 'Laptop');
+    function Probe() {
+      return <p>status: {useSignInCallback(params).status}</p>;
+    }
+    function Screen({ mount }: { mount: number }) {
+      return <Probe key={mount} />;
+    }
+    const { rerender } = render(
+      <PactProvider
+        open={async () => store}
+        appId={APP_ID}
+        deviceName='Test'
+        redirectUri={REDIRECT_URI}
+      >
+        <Screen mount={1} />
+      </PactProvider>
+    );
+    expect(await screen.findByText('status: success')).toBeTruthy();
+    rerender(
+      <PactProvider
+        open={async () => store}
+        appId={APP_ID}
+        deviceName='Test'
+        redirectUri={REDIRECT_URI}
+      >
+        <Screen mount={2} />
+      </PactProvider>
+    );
+    await sleep(50);
+    expect(screen.getByText('status: success')).toBeTruthy();
+    expect(completeSignIn).toHaveBeenCalledTimes(1);
   });
 
   it('sends nothing while a parameter is missing', async () => {

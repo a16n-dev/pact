@@ -15,48 +15,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
-    name: ${{ matrix.package.name }}
+  client:
+    name: '@a16n/pact-client'
     runs-on: ubuntu-latest
     permissions:
       contents: write # push the version tag
       id-token: write # npm trusted publishing (OIDC)
-
-    strategy:
-      # One at a time, client first: the React bindings' peer range names the
-      # client version published alongside them.
-      max-parallel: 1
-      matrix:
-        package:
-          - name: '@a16n/pact-client'
-            directory: client
-          - name: '@a16n/pact-react'
-            directory: react
-
     env:
-      PACKAGE: ${{ matrix.package.name }}
-      DIRECTORY: ${{ matrix.package.directory }}
-
-    steps:
+      PACKAGE: '@a16n/pact-client'
+      DIRECTORY: client
+    steps: &publish-steps
       - uses: actions/checkout@v5
 
       - name: Read package version
         id: version
         run: echo "version=$(node -p "require('./packages/$DIRECTORY/package.json').version")" >> "$GITHUB_OUTPUT"
 
+      - uses: pnpm/action-setup@v5
+
       - name: Check if already published
         id: check
         run: |
-          if npm view "$PACKAGE@${{ steps.version.outputs.version }}" version >/dev/null 2>&1; then
+          if pnpm view "$PACKAGE@${{ steps.version.outputs.version }}" version >/dev/null 2>&1; then
             echo "::notice::$PACKAGE ${{ steps.version.outputs.version }} is already on npm — nothing to do."
             echo "publish=false" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::$PACKAGE ${{ steps.version.outputs.version }} is new — publishing."
             echo "publish=true" >> "$GITHUB_OUTPUT"
           fi
-
-      - uses: pnpm/action-setup@v5
-        if: steps.check.outputs.publish == 'true'
 
       - uses: actions/setup-node@v5
         if: steps.check.outputs.publish == 'true'
@@ -85,9 +71,23 @@ jobs:
       - name: Tag release
         if: steps.check.outputs.publish == 'true'
         env:
-          TAG: ${{ matrix.package.directory }}-v${{ steps.version.outputs.version }}
+          TAG: ${{ env.DIRECTORY }}-v${{ steps.version.outputs.version }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "$PACKAGE ${{ steps.version.outputs.version }}"
           git push origin "$TAG"
+
+  react:
+    name: '@a16n/pact-react'
+    # The React bindings' peer range names the client version published
+    # alongside them, so the client must be on npm first.
+    needs: client
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the version tag
+      id-token: write # npm trusted publishing (OIDC)
+    env:
+      PACKAGE: '@a16n/pact-react'
+      DIRECTORY: react
+    steps: *publish-steps

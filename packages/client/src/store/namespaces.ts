@@ -280,7 +280,8 @@ export type StoreSync = {
   /**
    * Routine sync for app launch, foreground and pull-to-refresh: drains the
    * outbox, pulls, then pushes blobs and pulls the referenced ones when the
-   * store has a blob adapter. A no-op when signed out. When the drain fails
+   * store has a blob adapter. A no-op when signed out, and stops quietly at
+   * a sign-out made while the drain runs. When the drain fails
    * it still pulls, unless the device was signed out, then throws the
    * drain's error without the blob step.
    */
