@@ -2,6 +2,8 @@ import type { AdapterRecord, StoredRecord } from '../record';
 
 export const CONFIG = '_config';
 export const OUTBOX = '_outbox';
+// Not stored: the change name reported when this device signs in or out.
+export const SESSION = '_session';
 export const HELD = '_held';
 export const TEXT_BASES = '_textBases';
 

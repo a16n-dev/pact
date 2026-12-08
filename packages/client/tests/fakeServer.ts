@@ -92,6 +92,10 @@ export class FakeServer {
   private readonly sockets = new Map<string, Set<FakeSocket>>();
   /** When set, every request fails as if the network were down. */
   offline = false;
+  /** When set, every push is refused with a 400. */
+  refusePushes = false;
+  /** When cleared, signing out leaves the realtime socket open, as when the server closes it later. */
+  closeSocketsOnSignOut = true;
   /** When set, push behaves like a server from before generations: it writes every document and reports no rejections. */
   ignoresGenerations = false;
   /** Pushed documents rejected over the server's life. */
@@ -133,7 +137,7 @@ export class FakeServer {
       });
     }
     if (path === '/auth/signout' && method === 'POST') {
-      this.revoke(auth.token);
+      this.revoke(auth.token, this.closeSocketsOnSignOut);
       return new Response(null, { status: 204 });
     }
     if (path === '/sync/push' && method === 'POST') return this.push(app, auth, init?.body);
@@ -203,10 +207,11 @@ export class FakeServer {
     return token;
   }
 
-  revoke(token: string): void {
+  revoke(token: string, closeSockets = true): void {
     const auth = this.tokens.get(token);
     if (!auth) return;
     this.tokens.delete(token);
+    if (!closeSockets) return;
     for (const socket of this.sockets.get(auth.appId) ?? []) {
       if (socket.token === token) socket.serverClose(1000, 'signed out');
     }
@@ -342,6 +347,7 @@ export class FakeServer {
   private push(app: App, auth: Token, body: BodyInit | null | undefined): Response {
     const { documents } = JSON.parse(String(body)) as { documents: PushedDocument[] };
     if (!Array.isArray(documents)) return error(400, 'bad_request');
+    if (this.refusePushes) return error(400, 'refused');
     if (documents.length > this.maxPushDocuments) return error(413, 'too_many_documents');
     for (const doc of documents) {
       if (new TextEncoder().encode(doc.data).length > 1_000_000)
